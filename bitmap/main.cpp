@@ -1,10 +1,15 @@
+#include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -35,20 +40,20 @@ struct BmpHeader {
     std::uint32_t colorsImportant;
 };
 
-struct Color {
-    int red;
-    int green;
-    int blue;
+struct Pixel {
+    std::uint8_t R;
+    std::uint8_t G;
+    std::uint8_t B;
+    double Y;
+
+    Pixel(int red = 0, int green = 0, int blue = 0)
+        : R(static_cast<std::uint8_t>(red)),
+          G(static_cast<std::uint8_t>(green)),
+          B(static_cast<std::uint8_t>(blue)),
+          // Коэффициенты умножены на 10000, чтобы точно округлять значения вида N.5.
+          Y((2126 * R + 7152 * G + 722 * B) / 10000.0) {}
 };
 
-struct Corner {
-    std::string_view name;
-    std::uint64_t x;
-    std::uint64_t row;
-    Color color{};
-};
-
-using Corners = std::array<Corner, 4>;
 using Masks = std::array<std::uint32_t, 3>;
 
 std::uint32_t littleEndian(const Bytes& bytes, std::uint64_t offset, int count) {
@@ -142,7 +147,7 @@ void printHeader(const BmpHeader& header) {
               << "Важных цветов: " << header.colorsImportant << '\n';
 }
 
-std::vector<Color> readPalette(const Bytes& bytes, const BmpHeader& header) {
+std::vector<Pixel> readPalette(const Bytes& bytes, const BmpHeader& header) {
     const std::uint32_t maxColors = 1u << header.bitsPerPixel;
     const auto count = header.colorsUsed == 0 ? maxColors : header.colorsUsed;
     const std::uint64_t start = 14 + header.infoHeaderSize;
@@ -150,7 +155,7 @@ std::vector<Color> readPalette(const Bytes& bytes, const BmpHeader& header) {
         throw std::runtime_error("Некорректная или неполная палитра");
     }
 
-    std::vector<Color> palette;
+    std::vector<Pixel> palette;
     for (std::uint32_t i = 0; i < count; ++i) {
         const auto offset = start + i * 4;
         palette.push_back({bytes[offset + 2], bytes[offset + 1], bytes[offset]});
@@ -158,7 +163,7 @@ std::vector<Color> readPalette(const Bytes& bytes, const BmpHeader& header) {
     return palette;
 }
 
-Color paletteColor(const std::vector<Color>& palette, unsigned index) {
+Pixel paletteColor(const std::vector<Pixel>& palette, unsigned index) {
     if (index >= palette.size()) {
         throw std::runtime_error("Индекс цвета выходит за пределы палитры");
     }
@@ -210,39 +215,56 @@ int channel(std::uint32_t pixel, std::uint32_t mask) {
     return (static_cast<std::uint64_t>(value) * 255 + maxValue / 2) / maxValue;
 }
 
-void readStoredCorners(const Bytes& bytes, const BmpHeader& header,
-                       std::uint64_t height, std::uint64_t dataEnd, Corners& corners) {
+std::size_t pixelCount(const BmpHeader& header, std::uint64_t height) {
+    const auto count = static_cast<std::uint64_t>(header.width) * height;
+    if (count > std::vector<Pixel>().max_size()) {
+        throw std::runtime_error("Слишком много пикселей");
+    }
+    return static_cast<std::size_t>(count);
+}
+
+std::vector<Pixel> readStoredPixels(const Bytes& bytes, const BmpHeader& header,
+                                    std::uint64_t height, std::uint64_t dataEnd) {
     const unsigned bits = header.bitsPerPixel;
-    const auto rowBits = static_cast<std::uint64_t>(header.width) * bits;
-    const auto stride = ((rowBits + 31) / 32) * 4;
+    const auto width = static_cast<std::uint64_t>(header.width);
+    const auto stride = ((width * bits + 31) / 32) * 4;
     if (height > (dataEnd - header.dataOffset) / stride) {
         throw std::runtime_error("Данные пикселей обрезаны");
     }
 
+    std::vector<Pixel> pixels;
+    pixels.reserve(pixelCount(header, height));
+
     if (bits <= 8) {
         const auto palette = readPalette(bytes, header);
-        for (auto& corner : corners) {
-            const auto offset = header.dataOffset + corner.row * stride + corner.x * bits / 8;
-            corner.color = paletteColor(palette, packedIndex(bytes[offset], corner.x, bits));
+        for (std::uint64_t y = 0; y < height; ++y) {
+            const auto row = header.height < 0 ? y : height - 1 - y;
+            const auto start = header.dataOffset + row * stride;
+            for (std::uint64_t x = 0; x < width; ++x) {
+                const auto index = packedIndex(bytes[start + x * bits / 8], x, bits);
+                pixels.push_back(paletteColor(palette, index));
+            }
         }
-        return;
+        return pixels;
     }
 
     const auto masks = readMasks(bytes, header);
-    for (auto& corner : corners) {
-        const auto offset = header.dataOffset + corner.row * stride + corner.x * (bits / 8);
-        const auto pixel = littleEndian(bytes, offset, bits / 8);
-        corner.color = {channel(pixel, masks[0]), channel(pixel, masks[1]),
-                        channel(pixel, masks[2])};
+    for (std::uint64_t y = 0; y < height; ++y) {
+        const auto row = header.height < 0 ? y : height - 1 - y;
+        const auto start = header.dataOffset + row * stride;
+        for (std::uint64_t x = 0; x < width; ++x) {
+            const auto pixel = littleEndian(bytes, start + x * (bits / 8), bits / 8);
+            pixels.emplace_back(channel(pixel, masks[0]), channel(pixel, masks[1]),
+                                channel(pixel, masks[2]));
+        }
     }
+    return pixels;
 }
 
-void readRleCorners(const Bytes& bytes, const BmpHeader& header,
-                    std::uint64_t height, std::uint64_t dataEnd, Corners& corners) {
+std::vector<Pixel> readRlePixels(const Bytes& bytes, const BmpHeader& header,
+                                 std::uint64_t height, std::uint64_t dataEnd) {
     const auto palette = readPalette(bytes, header);
-    for (auto& corner : corners) {
-        corner.color = palette.front();
-    }
+    std::vector<Pixel> pixels(pixelCount(header, height), palette.front());
 
     const auto width = static_cast<std::uint64_t>(header.width);
     const unsigned bits = header.bitsPerPixel;
@@ -255,7 +277,7 @@ void readRleCorners(const Bytes& bytes, const BmpHeader& header,
         const unsigned value = bytes[position++];
         if (count == 0 && value <= 2) {
             if (value == 1) {
-                return;
+                return pixels;
             }
             if (value == 0) {
                 x = 0;
@@ -284,15 +306,12 @@ void readRleCorners(const Bytes& bytes, const BmpHeader& header,
             throw std::runtime_error("Некорректная или обрезанная серия RLE");
         }
 
-        for (auto& corner : corners) {
-            if (corner.row != row || corner.x < x || corner.x >= x + length) {
-                continue;
-            }
-            const auto indexInRun = corner.x - x;
+        const auto start = (height - 1 - row) * width + x;
+        for (unsigned indexInRun = 0; indexInRun < length; ++indexInRun) {
             const auto colorIndex = count == 0
                 ? packedIndex(bytes[position + indexInRun * bits / 8], indexInRun, bits)
                 : packedIndex(value, indexInRun, bits);
-            corner.color = paletteColor(palette, colorIndex);
+            pixels[start + indexInRun] = paletteColor(palette, colorIndex);
         }
         x += length;
         position += paddedBytes;
@@ -300,19 +319,8 @@ void readRleCorners(const Bytes& bytes, const BmpHeader& header,
     throw std::runtime_error("В RLE отсутствует признак конца изображения");
 }
 
-Corners readCorners(const Bytes& bytes, const BmpHeader& header) {
-    const auto width = static_cast<std::uint64_t>(header.width);
-    const auto signedHeight = static_cast<std::int64_t>(header.height);
-    const auto height = static_cast<std::uint64_t>(signedHeight < 0 ? -signedHeight : signedHeight);
-    const auto top = header.height < 0 ? 0 : height - 1;
-    const auto bottom = header.height < 0 ? height - 1 : 0;
-    Corners corners{{
-        {"Верхний левый", 0, top},
-        {"Верхний правый", width - 1, top},
-        {"Нижний левый", 0, bottom},
-        {"Нижний правый", width - 1, bottom},
-    }};
-
+std::vector<Pixel> readPixels(const Bytes& bytes, const BmpHeader& header,
+                              std::uint64_t height) {
     // Некоторые BMP хранят после пикселей профиль цвета, поэтому используем размер данных.
     std::uint64_t dataEnd = header.fileSize == 0 ? bytes.size() : header.fileSize;
     if (header.imageSize != 0) {
@@ -325,34 +333,259 @@ Corners readCorners(const Bytes& bytes, const BmpHeader& header) {
     const auto bits = header.bitsPerPixel;
     if (header.compression == uncompressed &&
         (bits == 1 || bits == 4 || bits == 8 || bits == 16 || bits == 24 || bits == 32)) {
-        readStoredCorners(bytes, header, height, dataEnd, corners);
-    } else if (header.compression == bitfields && (bits == 16 || bits == 32)) {
-        readStoredCorners(bytes, header, height, dataEnd, corners);
-    } else if (header.height > 0 &&
-               ((header.compression == rle4 && bits == 4) ||
-                (header.compression == rle8 && bits == 8))) {
-        readRleCorners(bytes, header, height, dataEnd, corners);
-    } else {
-        throw std::runtime_error("Неподдерживаемое сочетание глубины цвета и сжатия BMP");
+        return readStoredPixels(bytes, header, height, dataEnd);
     }
-    return corners;
+    if (header.compression == bitfields && (bits == 16 || bits == 32)) {
+        return readStoredPixels(bytes, header, height, dataEnd);
+    }
+    if (header.height > 0 &&
+        ((header.compression == rle4 && bits == 4) ||
+         (header.compression == rle8 && bits == 8))) {
+        return readRlePixels(bytes, header, height, dataEnd);
+    }
+    throw std::runtime_error("Неподдерживаемое сочетание глубины цвета и сжатия BMP");
+}
+
+using Histogram = std::array<std::uint64_t, 256>;
+
+struct Histograms {
+    Histogram Y{};
+    Histogram R{};
+    Histogram G{};
+    Histogram B{};
+};
+
+struct Statistics {
+    double mean;
+    double median;
+};
+
+struct WhiteBalance {
+    double target{};
+    std::array<double, 3> gains{};
+    std::array<Statistics, 3> statistics{};
+    std::array<Histogram, 3> histograms{};
+};
+
+int histogramIndex(double value) {
+    return static_cast<int>(std::lround(std::clamp(value, 0.0, 255.0)));
+}
+
+double histogramSum(const Histogram& histogram) {
+    double sum = 0;
+    for (std::size_t i = 0; i < histogram.size(); ++i) {
+        sum += static_cast<double>(i) * histogram[i];
+    }
+    return sum;
+}
+
+double histogramMedian(const Histogram& histogram, std::uint64_t count) {
+    const auto left = (count - 1) / 2;
+    const auto right = count / 2;
+    std::uint64_t cumulative = 0;
+    int lower = -1;
+    for (std::size_t i = 0; i < histogram.size(); ++i) {
+        cumulative += histogram[i];
+        if (lower == -1 && cumulative > left) {
+            lower = static_cast<int>(i);
+        }
+        if (cumulative > right) {
+            return (lower + static_cast<double>(i)) / 2;
+        }
+    }
+    throw std::logic_error("Размер гистограммы не совпадает с числом пикселей");
+}
+
+int imageHeight(const BmpHeader& header) {
+    if (header.height == std::numeric_limits<std::int32_t>::min()) {
+        throw std::runtime_error("Высота изображения не помещается в int");
+    }
+    return header.height < 0 ? -header.height : header.height;
+}
+
+class Bitmap {
+public:
+    Bitmap(const Bytes& bytes, const BmpHeader& header)
+        : width(header.width),
+          height(imageHeight(header)),
+          pixels(readPixels(bytes, header, height)) {
+        for (const auto& pixel : pixels) {
+            ++histograms.Y[histogramIndex(pixel.Y)];
+            ++histograms.R[pixel.R];
+            ++histograms.G[pixel.G];
+            ++histograms.B[pixel.B];
+            luminanceSum += pixel.Y;
+        }
+    }
+
+    Pixel GetPixel(int x, int y) const {
+        if (x < 0 || x >= width || y < 0 || y >= height) {
+            throw std::out_of_range("Координаты пикселя вне изображения");
+        }
+        return pixels[static_cast<std::size_t>(y) * width + x];
+    }
+
+    int Width() const { return width; }
+    int Height() const { return height; }
+
+    const Histograms& GetHistograms() const { return histograms; }
+
+    Statistics EvaluateExposure() const {
+        return {luminanceSum / pixels.size(), histogramMedian(histograms.Y, pixels.size())};
+    }
+
+    WhiteBalance EvaluateWhiteBalance() const {
+        const auto count = pixels.size();
+        const std::array<double, 3> means{
+            histogramSum(histograms.R) / count,
+            histogramSum(histograms.G) / count,
+            histogramSum(histograms.B) / count,
+        };
+
+        WhiteBalance result;
+        result.target = *std::max_element(means.begin(), means.end());
+        std::array<double, 3> correctedSums{};
+        for (std::size_t channel = 0; channel < means.size(); ++channel) {
+            // Полностью отсутствующий канал остаётся нулевым.
+            result.gains[channel] = means[channel] == 0 ? 1 : result.target / means[channel];
+        }
+
+        for (const auto& pixel : pixels) {
+            const std::array values{pixel.R, pixel.G, pixel.B};
+            for (std::size_t channel = 0; channel < values.size(); ++channel) {
+                const double corrected = std::min(values[channel] * result.gains[channel], 255.0);
+                ++result.histograms[channel][histogramIndex(corrected)];
+                correctedSums[channel] += corrected;
+            }
+        }
+
+        for (std::size_t channel = 0; channel < means.size(); ++channel) {
+            result.statistics[channel] = {
+                correctedSums[channel] / count,
+                histogramMedian(result.histograms[channel], count),
+            };
+        }
+        return result;
+    }
+
+    void WriteFocusMap(const std::filesystem::path& path) const {
+        writeMap(path, [this](int x, int y) {
+            const auto sample = [this](int x, int y) {
+                return GetPixel(std::clamp(x, 0, width - 1),
+                                std::clamp(y, 0, height - 1)).Y;
+            };
+            // Операторы Собеля по горизонтали и вертикали.
+            const double dx = sample(x + 1, y - 1) + 2 * sample(x + 1, y) + sample(x + 1, y + 1)
+                            - sample(x - 1, y - 1) - 2 * sample(x - 1, y) - sample(x - 1, y + 1);
+            const double dy = sample(x - 1, y + 1) + 2 * sample(x, y + 1) + sample(x + 1, y + 1)
+                            - sample(x - 1, y - 1) - 2 * sample(x, y - 1) - sample(x + 1, y - 1);
+            const int strength = histogramIndex(std::hypot(dx, dy) / 4);
+            return Pixel(strength, strength, strength);
+        });
+    }
+
+    void WriteFalseColor(const std::filesystem::path& path) const {
+        writeMap(path, [this](int x, int y) {
+            const double luminance = GetPixel(x, y).Y;
+            if (luminance < 32) return Pixel(0, 0, 255);
+            if (luminance < 96) return Pixel(0, 255, 255);
+            if (luminance < 160) return Pixel(0, 255, 0);
+            if (luminance < 224) return Pixel(255, 255, 0);
+            return Pixel(255, 0, 0);
+        });
+    }
+
+private:
+    template <class MapColor>
+    void writeMap(const std::filesystem::path& path, MapColor mapColor) const {
+        std::ofstream file(path, std::ios::binary);
+        if (!file) {
+            throw std::runtime_error("Не удалось создать карту " + path.string());
+        }
+        file << "P6\n" << width << ' ' << height << "\n255\n";
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                const auto pixel = mapColor(x, y);
+                const std::array rgb{pixel.R, pixel.G, pixel.B};
+                file.write(reinterpret_cast<const char*>(rgb.data()), rgb.size());
+            }
+        }
+        file.close();
+        if (!file) {
+            throw std::runtime_error("Не удалось записать карту " + path.string());
+        }
+    }
+
+    int width;
+    int height;
+    std::vector<Pixel> pixels;
+    Histograms histograms{};
+    double luminanceSum = 0;
+};
+
+void printCorner(std::string_view name, Pixel pixel) {
+    std::cout << name << ": R: " << static_cast<int>(pixel.R)
+              << " G: " << static_cast<int>(pixel.G)
+              << " B: " << static_cast<int>(pixel.B) << '\n';
+}
+
+void printAnalysis(const Bitmap& bitmap) {
+    const auto exposure = bitmap.EvaluateExposure();
+    const auto balance = bitmap.EvaluateWhiteBalance();
+    const auto& histograms = bitmap.GetHistograms();
+
+    std::cout << std::fixed << std::setprecision(4)
+              << "\nЭкспозиция Y: среднее " << exposure.mean
+              << ", медиана " << exposure.median << '\n'
+              << "Цель баланса белого: " << balance.target << '\n';
+
+    constexpr std::string_view channels = "RGB";
+    for (std::size_t i = 0; i < channels.size(); ++i) {
+        const auto& stats = balance.statistics[i];
+        std::cout << channels[i] << " после баланса белого: усиление " << balance.gains[i]
+                  << ", среднее " << stats.mean << ", медиана " << stats.median << '\n';
+    }
+
+    std::cout << "\nУровень,Y,R,G,B,R после баланса,G после баланса,B после баланса\n";
+    for (std::size_t i = 0; i < histograms.Y.size(); ++i) {
+        std::cout << i << ',' << histograms.Y[i] << ',' << histograms.R[i] << ','
+                  << histograms.G[i] << ',' << histograms.B[i] << ','
+                  << balance.histograms[0][i] << ',' << balance.histograms[1][i] << ','
+                  << balance.histograms[2][i] << '\n';
+    }
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+    const bool writeMaps = argc == 4 && std::string_view(argv[2]) == "--maps";
+    if (argc > 2 && !writeMaps) {
+        std::cerr << "Использование: bitmap [файл.bmp [--maps префикс]]\n";
+        return 1;
+    }
     std::filesystem::path path = argc > 1 ? argv[1] : "Rufous-Hummingbird_16_colors.bmp";
     try {
         if (argc == 1 && !std::filesystem::exists(path)) {
             path = "bitmap" / path;
         }
+
         const auto bytes = readFile(path);
         const auto header = readHeader(bytes);
         printHeader(header);
-        for (const auto& corner : readCorners(bytes, header)) {
-            const auto& color = corner.color;
-            std::cout << corner.name << ": R: " << color.red
-                      << " G: " << color.green << " B: " << color.blue << '\n';
+
+        const Bitmap bitmap(bytes, header);
+        const int right = bitmap.Width() - 1;
+        const int bottom = bitmap.Height() - 1;
+        printCorner("Верхний левый", bitmap.GetPixel(0, 0));
+        printCorner("Верхний правый", bitmap.GetPixel(right, 0));
+        printCorner("Нижний левый", bitmap.GetPixel(0, bottom));
+        printCorner("Нижний правый", bitmap.GetPixel(right, bottom));
+
+        printAnalysis(bitmap);
+        if (writeMaps) {
+            const std::string prefix = argv[3];
+            bitmap.WriteFocusMap(prefix + "-focus.ppm");
+            bitmap.WriteFalseColor(prefix + "-false-color.ppm");
         }
     } catch (const std::exception& error) {
         std::cerr << error.what() << " (" << path.string() << ")\n";
