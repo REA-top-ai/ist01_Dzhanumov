@@ -10,6 +10,7 @@ int main(int argc, char** argv) {
         const std::filesystem::path listPath = argv[1];
         const std::filesystem::path indexPath = argv[2];
         List list(listPath);
+        // Разные пути могут вести к одному файлу. Проверяем это, чтобы индекс не затёр список.
         if (std::filesystem::exists(indexPath) &&
             std::filesystem::equivalent(listPath, indexPath)) {
             throw std::invalid_argument("Для индекса нужен отдельный файл");

@@ -9,6 +9,7 @@
 
 inline int parseNumber(std::string_view text) {
     const std::string original(text);
+    // from_chars для целых принимает минус, а плюс обрабатываем сами.
     if (!text.empty() && text.front() == '+') {
         text.remove_prefix(1);
         if (!text.empty() && text.front() == '-') {
@@ -19,6 +20,7 @@ inline int parseNumber(std::string_view text) {
         int value = 0;
         const auto* end = text.data() + text.size();
         const auto result = std::from_chars(text.data(), end, value);
+        // Проверяем и ошибку преобразования, и конец строки. Иначе 12abc могло бы стать числом 12.
         if (result.ec == std::errc{} && result.ptr == end) {
             return value;
         }

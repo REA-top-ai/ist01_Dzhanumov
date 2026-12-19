@@ -11,6 +11,7 @@ List::List(const std::filesystem::path& path) : List() {
     if (!input) {
         throw std::runtime_error("Не удалось открыть список " + path.string());
     }
+    // В файле сначала метка LST1, потом число элементов и по 4 байта на каждое число.
     binary::expectMagic(input, "LST1");
     const auto count = binary::readUnsigned(input, 4);
     if (count > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
@@ -18,6 +19,7 @@ List::List(const std::filesystem::path& path) : List() {
     }
     binary::expectSize(input, count * 4);
     for (std::uint64_t i = 0; i < count; ++i) {
+        // Читаем сырые биты и трактуем их как число со знаком, иначе потеряем минус.
         add(static_cast<std::int32_t>(binary::readUnsigned(input, 4)));
     }
 }
@@ -25,6 +27,7 @@ List::List(const std::filesystem::path& path) : List() {
 List::~List() {
     while (head != nullptr) {
         auto* node = head;
+        // Запоминаем следующий адрес до delete. После delete читать поля узла уже нельзя.
         head = node->next;
         delete node;
     }
@@ -52,8 +55,10 @@ void List::add(int value) {
     if (count_ == std::numeric_limits<int>::max()) {
         throw std::length_error("Список уже достиг максимального размера");
     }
+    // this — адрес списка, который будет владеть новым узлом.
     auto* node = new List(value, this);
     node->previous = tail;
+    // У первого узла нет соседа слева, он сразу станет и head, и tail.
     if (tail == nullptr) {
         head = node;
     } else {
@@ -61,6 +66,7 @@ void List::add(int value) {
     }
     tail = node;
     ++count_;
+    // После изменения списка старая версия индекса больше не годится.
     ++revision_;
 }
 
@@ -69,6 +75,7 @@ void List::remove(List* node) {
     if (!owns(node)) {
         throw std::invalid_argument("Узел не принадлежит этому списку");
     }
+    // Соединяем соседей в обход узла. На концах списка вместо соседа меняем head или tail.
     if (node->previous != nullptr) {
         node->previous->next = node->next;
     } else {
@@ -79,6 +86,7 @@ void List::remove(List* node) {
     } else {
         tail = node->previous;
     }
+    // Ссылки на этот узел уже убраны из цепочки, теперь освобождаем память.
     delete node;
     --count_;
     ++revision_;
@@ -95,6 +103,7 @@ void List::serialize(const std::filesystem::path& path) const {
         output.write("LST1", 4);
         binary::writeUnsigned(output, count_, 4);
         for (auto* node = head; node != nullptr; node = node->next) {
+            // В файл идут биты числа, в том числе отрицательного. Адрес узла туда не пишем.
             binary::writeUnsigned(output, static_cast<std::uint32_t>(node->value_), 4);
         }
     });

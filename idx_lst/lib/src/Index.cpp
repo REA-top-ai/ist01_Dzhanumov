@@ -37,6 +37,7 @@ Index::Index(const std::filesystem::path& path, List* list) : list_(list) {
     }
     binary::expectMagic(input, "IDX1");
     const auto listSize = binary::readUnsigned(input, 4);
+    // Одного размера мало. Контрольная сумма помогает заметить изменения чисел или их порядка.
     const auto checksum = binary::readUnsigned(input, 8);
     const auto entries = binary::readUnsigned(input, 4);
     if (listSize != static_cast<std::uint64_t>(list_->size()) ||
@@ -45,6 +46,7 @@ Index::Index(const std::filesystem::path& path, List* list) : list_(list) {
     }
     binary::expectSize(input, entries * 4);
 
+    // По номеру элемента хотим сразу получить адрес. Вектор избавляет от обхода списка для каждого номера.
     std::vector<List*> items;
     std::unordered_set<int> distinct;
     for (auto* item = list_->head; item != nullptr; item = item->next) {
@@ -62,6 +64,7 @@ Index::Index(const std::filesystem::path& path, List* list) : list_(list) {
             throw std::runtime_error("Позиция в индексе выходит за пределы списка");
         }
         auto* item = items[position];
+        // На диске ключи уже отсортированы и идут без повторов. Проверяем это при чтении.
         if (!nodes_.empty() && nodes_.back()->item_->value() >= item->value()) {
             throw std::runtime_error("Ключи индекса должны строго возрастать");
         }
@@ -80,6 +83,7 @@ void Index::requireContainer() const {
 
 void Index::requireCurrent() const {
     requireContainer();
+    // Если узел уже удалили из списка, указатель в дереве мог остаться без объекта.
     if (revision_ != list_->revision_) {
         throw std::logic_error("Список изменился. Обновите индекс перед использованием");
     }
@@ -94,10 +98,12 @@ void Index::rebuild() {
     std::unordered_set<int> seen;
     std::uint32_t position = 0;
     for (auto* item = list_->head; item != nullptr; item = item->next, ++position) {
+        // Один ключ на каждое число. При повторе оставляем ссылку на первое вхождение.
         if (seen.insert(item->value()).second) {
             entries.push_back({item, position});
         }
     }
+    // Сортируем будущие ключи дерева. Сам список остаётся в исходном порядке.
     std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
         return a.item->value() < b.item->value();
     });
@@ -107,6 +113,7 @@ void Index::rebuild() {
     for (const auto& entry : entries) {
         nodes.push_back(std::unique_ptr<Index>(new Index(entry.item, entry.position)));
     }
+    // Старые узлы освобождаются при выходе из функции, новые уже принадлежат индексу.
     nodes_.swap(nodes);
     revision_ = list_->revision_;
     result_ = {};
@@ -133,6 +140,7 @@ Index* Index::buildTree(std::size_t begin, std::size_t end) {
     if (begin == end) {
         return nullptr;
     }
+    // В отрезке [begin, end) берём середину корнем, половины уйдут в две ветки.
     const auto middle = begin + (end - begin) / 2;
     auto* node = nodes_[middle].get();
     node->left = buildTree(begin, middle);
@@ -149,9 +157,11 @@ const Index* Index::neighbor(int value, bool smaller) const {
     const Index* candidate = nullptr;
     for (auto* node = root_; node != nullptr;) {
         const int key = node->item_->value();
+        // Нашли число меньше нужного. Идём правее, вдруг там есть большее, но всё ещё меньше цели.
         if (smaller && key < value) {
             candidate = node;
             node = node->right;
+        // Для большего соседа всё наоборот. Ищем число поменьше в левой ветке.
         } else if (!smaller && key > value) {
             candidate = node;
             node = node->left;
@@ -164,6 +174,7 @@ const Index* Index::neighbor(int value, bool smaller) const {
 
 SearchResult* Index::search(int value) {
     requireCurrent();
+    // Обнуляем указатели прошлого поиска, чтобы не выдать старое совпадение.
     result_ = {};
     for (auto* node = root_; node != nullptr;) {
         const int key = node->item_->value();
@@ -171,6 +182,7 @@ SearchResult* Index::search(int value) {
             result_.exact = node->item_;
             return &result_;
         }
+        // Все меньшие ключи слева, все большие справа. Вторая ветка нам уже не нужна.
         node = value < key ? node->left : node->right;
     }
 
@@ -179,14 +191,17 @@ SearchResult* Index::search(int value) {
     const auto closest = [value](const Index* lower, const Index* upper) {
         if (lower == nullptr) return upper;
         if (upper == nullptr) return lower;
+        // Вычитаем в 64 битах. Расстояние между INT_MIN и INT_MAX не влезает в int.
         const auto lowerDistance = static_cast<std::int64_t>(value) - lower->item_->value();
         const auto upperDistance = static_cast<std::int64_t>(upper->item_->value()) - value;
+        // Если расстояния одинаковые, первым будет меньшее число.
         return lowerDistance <= upperDistance ? lower : upper;
     };
 
     const auto* first = closest(lower, upper);
     if (first != nullptr) {
         result_.nearest = first->item_;
+        // Заменяем только выбранного соседа. Два ближайших числа могут быть с одной стороны.
         if (first == lower) {
             lower = neighbor(first->item_->value(), true);
         } else {
@@ -202,10 +217,12 @@ SearchResult* Index::search(int value) {
 void Index::serialize(const std::filesystem::path& path) const {
     requireCurrent();
     binary::writeFile(path, [this](std::ostream& output) {
+        // После метки идут размер списка, контрольная сумма и число ключей.
         output.write("IDX1", 4);
         binary::writeUnsigned(output, list_->size(), 4);
         binary::writeUnsigned(output, fingerprint(*list_), 8);
         binary::writeUnsigned(output, nodes_.size(), 4);
+        // Пишем номера узлов списка в порядке их значений. Дерево соберём из них при загрузке.
         for (const auto& node : nodes_) {
             binary::writeUnsigned(output, node->position_, 4);
         }

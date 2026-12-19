@@ -9,6 +9,7 @@ int main(int argc, char** argv) {
     return runCommand([&] {
         const int value = parseNumber(argv[3]);
         List list(argv[1]);
+        // Передаём адрес списка. Индекс по номерам из файла найдёт его узлы.
         Index index(argv[2], &list);
         const auto* result = index.search(value);
         if (result->exact != nullptr) {

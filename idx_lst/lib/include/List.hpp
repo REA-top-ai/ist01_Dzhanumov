@@ -11,9 +11,11 @@ public:
     explicit List(const std::filesystem::path& path);
     ~List();
 
+    // Копия получила бы те же адреса узлов. Тогда оба списка попытались бы их удалить.
     List(const List&) = delete;
     List& operator=(const List&) = delete;
 
+    // head и tail нужны самому списку. next и previous связывают узлы между собой.
     List* head = nullptr;
     List* tail = nullptr;
     List* next = nullptr;
@@ -34,6 +36,7 @@ private:
 
     int value_ = 0;
     int count_ = 0;
+    // У контейнера owner_ пустой. У узла он указывает на список, которому тот принадлежит.
     List* owner_ = nullptr;
     std::uint64_t revision_ = 0;
 };

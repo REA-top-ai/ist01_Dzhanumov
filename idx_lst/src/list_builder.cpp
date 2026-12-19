@@ -8,6 +8,7 @@ int main(int argc, char** argv) {
     }
     return runCommand([&] {
         List list;
+        // argv[0] — имя программы, argv[1] — куда сохранить список. Числа идут с argv[2].
         for (int i = 2; i < argc; ++i) {
             list.add(parseNumber(argv[i]));
         }
