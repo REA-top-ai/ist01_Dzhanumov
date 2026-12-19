@@ -1,24 +1,25 @@
-#include <algorithm>
+#include <algorithm> //библиотека о std::clamp (удерживает число в диапазоне rgb (255))
 #include <array>
-#include <bit>
-#include <cmath>
-#include <cstdint>
-#include <filesystem>
-#include <fstream>
-#include <iomanip>
+#include <bit> // std::countr_zero() (0b1000 (3))
+#include <cmath> // std::lround округляет число std::hypot объединяет горизонтальное и вертикальное изменения яркости для карты фокуса.
+#include <cstdint> // Даёт целые типы точного размера. Например, std::uint8_t хранит один байт, std::uint32_t - беззнаковое 32-битное число,
+#include <filesystem> // std::filesystem::path хранит путь к файлу. std::filesystem::exists проверяет, есть ли файл
+#include <fstream> // std::ifstream читает байты из BMP, а std::ofstream записывает карты фокуса и экспозиции в файлы.
+#include <iomanip> //std::setprecision(4) вместе со std::fixed выводит четыре цифры после точки. Например, 130.1250.
 #include <iostream>
-#include <limits>
-#include <stdexcept>
+#include <limits> // std::numeric_limits<std::int32_t>::min() даёт минимальное значение этого типа.
+#include <stdexcept> // Даёт типы исключений. Например, при неверной сигнатуре код выбрасывает std::runtime_error, а при обращении к пикселю за границами картинки — std::out_of_range.
 #include <string>
-#include <string_view>
+#include <string_view> // std::string_view позволяет читать уже существующий текст без копирования.
 #include <vector>
 
 namespace {
 
-using Bytes = std::vector<std::uint8_t>;
+using Bytes = std::vector<std::uint8_t>; // короткое имя :)
 
-constexpr std::uint32_t uncompressed = 0;
-constexpr std::uint32_t rle8 = 1;
+constexpr std::uint32_t uncompressed = 0; // constexpr ознч - знач известно при компил и изм нельзя
+constexpr std::uint32_t rle8 = 1; //0 обозначает обычное хранение без сжатия, 1 и 2 — сжатие RLE для 8- и 4-битных изображений, а 3 — хранение цветов с явными битовыми масками. Благодаря именам дальше можно
+// написать header.compression == uncompressed и сразу понять, что проверяем.
 constexpr std::uint32_t rle4 = 2;
 constexpr std::uint32_t bitfields = 3;
 
@@ -26,9 +27,11 @@ struct BmpHeader {
     std::uint32_t fileSize;
     std::uint16_t reserved1;
     std::uint16_t reserved2;
+    // Позиция первого байта пикселей от начала файла.
     std::uint32_t dataOffset;
     std::uint32_t infoHeaderSize;
     std::int32_t width;
+    // Если высота со знаком минус, верхняя строка идёт первой.
     std::int32_t height;
     std::uint16_t planes;
     std::uint16_t bitsPerPixel;
@@ -44,6 +47,7 @@ struct Pixel {
     std::uint8_t R;
     std::uint8_t G;
     std::uint8_t B;
+    // Яркость может быть дробной, округлим её только для гистограммы.
     double Y;
 
     Pixel(int red = 0, int green = 0, int blue = 0)
@@ -58,6 +62,7 @@ using Masks = std::array<std::uint32_t, 3>;
 
 std::uint32_t littleEndian(const Bytes& bytes, std::uint64_t offset, int count) {
     std::uint32_t value = 0;
+    // Младший байт в BMP идёт первым, собираем число с конца. C8 01 = 1 * 256 + 200.
     for (int i = count - 1; i >= 0; --i) {
         value = value * 256 + bytes[offset + i];
     }
@@ -70,13 +75,16 @@ Bytes readFile(const std::filesystem::path& path) {
         throw std::runtime_error("Не удалось открыть файл");
     }
 
+    // Открыли с ios::ate, поэтому текущая позиция равна размеру файла.
     const auto size = file.tellg();
     if (size < 0 || static_cast<std::uint64_t>(size) > UINT32_MAX) {
         throw std::runtime_error("Недопустимый размер файла BMP");
     }
 
+    // Создаём вектор сразу нужной длины, дальше read запишет байты прямо в него.
     Bytes bytes(static_cast<std::size_t>(size));
     file.seekg(0);
+    // read ждёт char*. Меняем тип указателя на буфер, сами байты остаются теми же.
     if (!bytes.empty() &&
         !file.read(reinterpret_cast<char*>(bytes.data()), size)) {
         throw std::runtime_error("Не удалось прочитать файл");
@@ -88,10 +96,12 @@ BmpHeader readHeader(const Bytes& bytes) {
     if (bytes.size() < 2 || bytes[0] != 'B' || bytes[1] != 'M') {
         throw std::runtime_error("Нет сигнатуры BM");
     }
+    // Для наших BMP нужно хотя бы 14 + 40 байтов на оба заголовка.
     if (bytes.size() < 54) {
         throw std::runtime_error("Заголовок BMP обрезан");
     }
 
+    // Для каждого поля берём из таблицы BMP позицию и число байтов.
     const BmpHeader header{
         .fileSize = littleEndian(bytes, 2, 4),
         .reserved1 = static_cast<std::uint16_t>(littleEndian(bytes, 6, 2)),
@@ -149,6 +159,7 @@ void printHeader(const BmpHeader& header) {
 
 std::vector<Pixel> readPalette(const Bytes& bytes, const BmpHeader& header) {
     const std::uint32_t maxColors = 1u << header.bitsPerPixel;
+    // Ноль здесь означает полную палитру. Для 4 бит это 16 цветов.
     const auto count = header.colorsUsed == 0 ? maxColors : header.colorsUsed;
     const std::uint64_t start = 14 + header.infoHeaderSize;
     if (count > maxColors || start + count * 4 > header.dataOffset) {
@@ -158,6 +169,7 @@ std::vector<Pixel> readPalette(const Bytes& bytes, const BmpHeader& header) {
     std::vector<Pixel> palette;
     for (std::uint32_t i = 0; i < count; ++i) {
         const auto offset = start + i * 4;
+        // Палитра лежит как B, G, R, служебный байт. В Pixel передаём R, G, B.
         palette.push_back({bytes[offset + 2], bytes[offset + 1], bytes[offset]});
     }
     return palette;
@@ -171,6 +183,7 @@ Pixel paletteColor(const std::vector<Pixel>& palette, unsigned index) {
 }
 
 unsigned packedIndex(std::uint8_t byte, std::uint64_t x, unsigned bits) {
+    // При 4 битах байт 0xA3 даёт индекс 10 для левого пикселя и 3 для правого.
     const unsigned pixelsPerByte = 8 / bits;
     const unsigned shift = (pixelsPerByte - 1 - x % pixelsPerByte) * bits;
     return (byte >> shift) & ((1u << bits) - 1);
@@ -178,12 +191,14 @@ unsigned packedIndex(std::uint8_t byte, std::uint64_t x, unsigned bits) {
 
 Masks readMasks(const Bytes& bytes, const BmpHeader& header) {
     if (header.compression == uncompressed) {
+        // Обычный 16-битный BMP без своих масок использует по 5 бит на канал.
         if (header.bitsPerPixel == 16) {
             return {0x7C00, 0x03E0, 0x001F};
         }
         return {0x00FF0000, 0x0000FF00, 0x000000FF};
     }
 
+    // Маски идут после первых 40 байтов заголовка изображения, по 4 байта на канал.
     constexpr std::uint64_t maskOffset = 14 + 40;
     if (maskOffset + 12 > header.dataOffset) {
         throw std::runtime_error("Не удалось прочитать маски RGB");
@@ -193,12 +208,14 @@ Masks readMasks(const Bytes& bytes, const BmpHeader& header) {
         littleEndian(bytes, maskOffset + 4, 4),
         littleEndian(bytes, maskOffset + 8, 4),
     };
+    // Каналы не должны делить одни и те же биты.
     std::uint32_t used = 0;
     for (const auto mask : masks) {
         if (mask == 0 || (mask & used) != 0 ||
             (header.bitsPerPixel == 16 && mask > 0xFFFF)) {
             throw std::runtime_error("Некорректная маска RGB");
         }
+        // Убираем нули справа, чтобы проверить, что единицы в маске идут подряд.
         const auto normalized = mask >> std::countr_zero(mask);
         if ((normalized & (normalized + 1)) != 0) {
             throw std::runtime_error("Некорректная маска RGB");
@@ -210,12 +227,15 @@ Masks readMasks(const Bytes& bytes, const BmpHeader& header) {
 
 int channel(std::uint32_t pixel, std::uint32_t mask) {
     const auto shift = std::countr_zero(mask);
+    // Маска оставляет биты одного канала, сдвиг ставит их в младшие разряды.
     const auto value = (pixel & mask) >> shift;
     const auto maxValue = mask >> shift;
+    // Переводим канал в 0–255. Половина делителя нужна для округления.
     return (static_cast<std::uint64_t>(value) * 255 + maxValue / 2) / maxValue;
 }
 
 std::size_t pixelCount(const BmpHeader& header, std::uint64_t height) {
+    // Расширяем тип до умножения, иначе результат может переполнить 32 бита.
     const auto count = static_cast<std::uint64_t>(header.width) * height;
     if (count > std::vector<Pixel>().max_size()) {
         throw std::runtime_error("Слишком много пикселей");
@@ -227,6 +247,7 @@ std::vector<Pixel> readStoredPixels(const Bytes& bytes, const BmpHeader& header,
                                     std::uint64_t height, std::uint64_t dataEnd) {
     const unsigned bits = header.bitsPerPixel;
     const auto width = static_cast<std::uint64_t>(header.width);
+    // Длина строки вместе с добивкой до кратности 4 байтам.
     const auto stride = ((width * bits + 31) / 32) * 4;
     if (height > (dataEnd - header.dataOffset) / stride) {
         throw std::runtime_error("Данные пикселей обрезаны");
@@ -235,9 +256,11 @@ std::vector<Pixel> readStoredPixels(const Bytes& bytes, const BmpHeader& header,
     std::vector<Pixel> pixels;
     pixels.reserve(pixelCount(header, height));
 
+    // В палитровом BMP из пикселей сначала достаём номер цвета.
     if (bits <= 8) {
         const auto palette = readPalette(bytes, header);
         for (std::uint64_t y = 0; y < height; ++y) {
+            // В нашем массиве y = 0 сверху. При положительной высоте BMP записан снизу вверх.
             const auto row = header.height < 0 ? y : height - 1 - y;
             const auto start = header.dataOffset + row * stride;
             for (std::uint64_t x = 0; x < width; ++x) {
@@ -264,6 +287,7 @@ std::vector<Pixel> readStoredPixels(const Bytes& bytes, const BmpHeader& header,
 std::vector<Pixel> readRlePixels(const Bytes& bytes, const BmpHeader& header,
                                  std::uint64_t height, std::uint64_t dataEnd) {
     const auto palette = readPalette(bytes, header);
+    // RLE может пропустить пиксели. У них останется цвет с индексом 0.
     std::vector<Pixel> pixels(pixelCount(header, height), palette.front());
 
     const auto width = static_cast<std::uint64_t>(header.width);
@@ -275,6 +299,7 @@ std::vector<Pixel> readRlePixels(const Bytes& bytes, const BmpHeader& header,
     while (dataEnd - position >= 2) {
         const unsigned count = bytes[position++];
         const unsigned value = bytes[position++];
+        // В RLE команда 0 завершает строку, 1 завершает картинку, 2 пропускает пиксели.
         if (count == 0 && value <= 2) {
             if (value == 1) {
                 return pixels;
@@ -306,8 +331,10 @@ std::vector<Pixel> readRlePixels(const Bytes& bytes, const BmpHeader& header,
             throw std::runtime_error("Некорректная или обрезанная серия RLE");
         }
 
+        // RLE идёт снизу вверх, а вектор пикселей у нас начинается с верхней строки.
         const auto start = (height - 1 - row) * width + x;
         for (unsigned indexInRun = 0; indexInRun < length; ++indexInRun) {
+            // Либо читаем индексы из следующих байтов, либо повторяем цвет или пару цветов.
             const auto colorIndex = count == 0
                 ? packedIndex(bytes[position + indexInRun * bits / 8], indexInRun, bits)
                 : packedIndex(value, indexInRun, bits);
@@ -346,6 +373,7 @@ std::vector<Pixel> readPixels(const Bytes& bytes, const BmpHeader& header,
     throw std::runtime_error("Неподдерживаемое сочетание глубины цвета и сжатия BMP");
 }
 
+// Индекс — уровень яркости или цвета, значение — сколько пикселей туда попало.
 using Histogram = std::array<std::uint64_t, 256>;
 
 struct Histograms {
@@ -374,17 +402,20 @@ int histogramIndex(double value) {
 double histogramSum(const Histogram& histogram) {
     double sum = 0;
     for (std::size_t i = 0; i < histogram.size(); ++i) {
+        // Если уровень 100 встретился 5 раз, он добавляет к сумме 500.
         sum += static_cast<double>(i) * histogram[i];
     }
     return sum;
 }
 
 double histogramMedian(const Histogram& histogram, std::uint64_t count) {
+    // При чётном числе пикселей берём два средних, при нечётном это один и тот же.
     const auto left = (count - 1) / 2;
     const auto right = count / 2;
     std::uint64_t cumulative = 0;
     int lower = -1;
     for (std::size_t i = 0; i < histogram.size(); ++i) {
+        // Считаем, сколько пикселей уже прошли. Так находим середину без сортировки.
         cumulative += histogram[i];
         if (lower == -1 && cumulative > left) {
             lower = static_cast<int>(i);
@@ -397,6 +428,7 @@ double histogramMedian(const Histogram& histogram, std::uint64_t count) {
 }
 
 int imageHeight(const BmpHeader& header) {
+    // У самого маленького int32_t нет положительной пары в том же типе.
     if (header.height == std::numeric_limits<std::int32_t>::min()) {
         throw std::runtime_error("Высота изображения не помещается в int");
     }
@@ -422,6 +454,7 @@ public:
         if (x < 0 || x >= width || y < 0 || y >= height) {
             throw std::out_of_range("Координаты пикселя вне изображения");
         }
+        // Пропускаем y полных строк, потом ещё x пикселей в нужной строке.
         return pixels[static_cast<std::size_t>(y) * width + x];
     }
 
@@ -431,6 +464,7 @@ public:
     const Histograms& GetHistograms() const { return histograms; }
 
     Statistics EvaluateExposure() const {
+        // Среднее считаем по исходным Y, медиану — по округлённым значениям в гистограмме.
         return {luminanceSum / pixels.size(), histogramMedian(histograms.Y, pixels.size())};
     }
 
@@ -443,6 +477,7 @@ public:
         };
 
         WhiteBalance result;
+        // Самый яркий в среднем канал берём за цель. Звёздочка достаёт число из итератора.
         result.target = *std::max_element(means.begin(), means.end());
         std::array<double, 3> correctedSums{};
         for (std::size_t channel = 0; channel < means.size(); ++channel) {
@@ -453,6 +488,7 @@ public:
         for (const auto& pixel : pixels) {
             const std::array values{pixel.R, pixel.G, pixel.B};
             for (std::size_t channel = 0; channel < values.size(); ++channel) {
+                // После усиления канал может выйти за 255, дальше этого значения режем.
                 const double corrected = std::min(values[channel] * result.gains[channel], 255.0);
                 ++result.histograms[channel][histogramIndex(corrected)];
                 correctedSums[channel] += corrected;
@@ -470,6 +506,7 @@ public:
 
     void WriteFocusMap(const std::filesystem::path& path) const {
         writeMap(path, [this](int x, int y) {
+            // На краю берём ближайший пиксель с картинки, чтобы не выйти за границы.
             const auto sample = [this](int x, int y) {
                 return GetPixel(std::clamp(x, 0, width - 1),
                                 std::clamp(y, 0, height - 1)).Y;
@@ -479,6 +516,7 @@ public:
                             - sample(x - 1, y - 1) - 2 * sample(x - 1, y) - sample(x - 1, y + 1);
             const double dy = sample(x - 1, y + 1) + 2 * sample(x, y + 1) + sample(x + 1, y + 1)
                             - sample(x - 1, y - 1) - 2 * sample(x, y - 1) - sample(x + 1, y - 1);
+            // Чем резче меняется яркость рядом, тем светлее точка на карте фокуса.
             const int strength = histogramIndex(std::hypot(dx, dy) / 4);
             return Pixel(strength, strength, strength);
         });
@@ -486,6 +524,7 @@ public:
 
     void WriteFalseColor(const std::filesystem::path& path) const {
         writeMap(path, [this](int x, int y) {
+            // На карте экспозиции цвет зависит только от диапазона яркости Y.
             const double luminance = GetPixel(x, y).Y;
             if (luminance < 32) return Pixel(0, 0, 255);
             if (luminance < 96) return Pixel(0, 255, 255);
@@ -496,12 +535,14 @@ public:
     }
 
 private:
+    // Обе карты пишем одинаково. Отличается только функция выбора цвета пикселя.
     template <class MapColor>
     void writeMap(const std::filesystem::path& path, MapColor mapColor) const {
         std::ofstream file(path, std::ios::binary);
         if (!file) {
             throw std::runtime_error("Не удалось создать карту " + path.string());
         }
+        // P6 — формат PPM. После текстового заголовка идут байты R, G, B подряд.
         file << "P6\n" << width << ' ' << height << "\n255\n";
         for (int y = 0; y < height; ++y) {
             for (int x = 0; x < width; ++x) {
@@ -524,6 +565,7 @@ private:
 };
 
 void printCorner(std::string_view name, Pixel pixel) {
+    // uint8_t поток выводит как символ, поэтому приводим к int для числа.
     std::cout << name << ": R: " << static_cast<int>(pixel.R)
               << " G: " << static_cast<int>(pixel.G)
               << " B: " << static_cast<int>(pixel.B) << '\n';
@@ -565,6 +607,7 @@ int main(int argc, char** argv) {
     }
     std::filesystem::path path = argc > 1 ? argv[1] : "Rufous-Hummingbird_16_colors.bmp";
     try {
+        // Без аргументов ищем пример в текущей папке, потом в папке bitmap.
         if (argc == 1 && !std::filesystem::exists(path)) {
             path = "bitmap" / path;
         }
